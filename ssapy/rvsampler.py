@@ -810,6 +810,10 @@ class DirectInitializer:
             return self.samples[w]
 
 
+# Priors known to work unchanged on vector Orbits (RVProbability.lnprob_many).
+_VECTOR_PRIORS = (RPrior, VPrior, APrior, EPrior, EquinoctialExEyPrior)
+
+
 class RVProbability:
     """A class to manage MCMC sampling of orbits (parameterized by position and
     velocity at a given epoch) given some angular observations.
@@ -968,6 +972,219 @@ class RVProbability:
             chi += np.sign(chi)*1e5
         return chi, chiprior
 
+    # ------------------------------------------------------------------
+    # Vectorized evaluation
+    # ------------------------------------------------------------------
+    @property
+    def vectorizable(self):
+        """Whether batched (vector-Orbit) evaluation is available and efficient.
+
+        True only for the stock Keplerian propagator (whose ``_getRVMany`` is
+        vectorized over orbits), the built-in priors that are known to work
+        with vector orbits, and when ``chi``/``lnprob`` have not been
+        overridden by a subclass.
+        """
+        cls = type(self)
+        return (
+            type(self.propagator) is KeplerianPropagator
+            and cls.chi is RVProbability.chi
+            and cls.lnprob is RVProbability.lnprob
+            and all(type(p) in _VECTOR_PRIORS for p in (self.priors or []))
+        )
+
+    def _chi_batch(self, orbit, hit, prop_orbit=None):
+        """chi for a vector Orbit of bound orbits that has already been
+        clamped; ``hit`` flags rows that were clamped (1e5 penalty).  The
+        priors see ``orbit``, the propagation uses ``prop_orbit`` (default
+        ``orbit``)."""
+        porbit = orbit if prop_orbit is None else prop_orbit
+        if self.meanpm:
+            ra, dec, slant, pmra, pmdec, _ = radec(
+                porbit, self._time, obsPos=self._rStation,
+                obsVel=self._vStation, propagator=self.propagator, rate=True)
+            drarate = (pmra - self.pmra)/self._pmraSigma
+            ddecrate = (pmdec - self.pmdec)/self._pmdecSigma
+        else:
+            ra, dec, slant = radec(porbit, self._time, obsPos=self._rStation,
+                                   propagator=self.propagator)
+        dra = ((ra - self.ra + np.pi) % (2*np.pi)) - np.pi
+        dra = np.cos(dec)*dra/self._raSigma
+        ddec = (dec - self.dec)/self._decSigma
+        if self.meanpm:
+            chi = np.concatenate([dra, drarate, ddec, ddecrate], axis=1)
+        else:
+            chi = np.concatenate([dra, ddec], axis=1)
+        if self.damp > 0:
+            chi = damper(chi, self.damp)
+        n = chi.shape[0]
+        if self.priors is not None and len(self.priors) > 0:
+            cols = []
+            for prior in self.priors:
+                c = np.asarray(prior(orbit, distance=slant, chi=True))
+                if c.ndim == 1:
+                    c = c[:, None]
+                else:  # EquinoctialExEyPrior returns (2, n)
+                    c = c.T
+                if c.shape[0] != n:
+                    raise ValueError("prior did not return one row per orbit")
+                cols.append(c)
+            chiprior = np.concatenate(cols, axis=1)
+        else:
+            chiprior = np.zeros((n, 1))
+        if np.any(hit):
+            chi[hit] += np.sign(chi[hit])*1e5
+        return chi, chiprior
+
+    def chi_many(self, orbit, scalar_orbit=None, rv_only=True):
+        """Vectorized :meth:`chi` over a vector Orbit.
+
+        Row ``i`` of the output is bitwise identical to ``chi`` evaluated on
+        the ``i``-th scalar orbit.  Every branch of :meth:`chi` is reproduced
+        (velocity clamp, ``|r| < 1`` clamp, the 1e5 penalty, damping,
+        ``meanpm``).  Rows that cannot go through the vectorized Keplerian
+        solver (unbound after clamping, or non-finite) are evaluated with
+        the scalar :meth:`chi`, so they behave exactly as before (including
+        raising the same exceptions).  If the configuration is not
+        vectorizable at all, every row goes through the scalar path.
+
+        Parameters
+        ----------
+        orbit : Orbit
+            Vector Orbit (``orbit.r`` shaped (n, 3)).
+        scalar_orbit : callable, optional
+            ``scalar_orbit(i)`` returns the scalar Orbit equivalent to row
+            ``i``; used for the scalar fallback.  Default: ``orbit[i]``.
+        rv_only : bool
+            True if ``orbit`` is fully described by its ``r``, ``v`` and
+            ``t`` (so subsets can be rebuilt exactly).  Orbits built from
+            elements (e.g. equinoctial) carry derived state that indexing
+            would discard, so pass False; then the priors see the given
+            orbit while the propagation uses its (r, v, t) rebuild, exactly
+            as the scalar path does, and any batch needing a clamp or
+            holding an unbound orbit is handled by the scalar path.
+
+        Returns
+        -------
+        chilike : ndarray (n, nobs)
+        chiprior : ndarray (n, nprior)
+        """
+        n = len(orbit)
+        if scalar_orbit is None:
+            def scalar_orbit(i):
+                return orbit[i]
+
+        def scalar_rows(rows):
+            res = [self.chi(scalar_orbit(i)) for i in rows]
+            return (np.array([c for c, _ in res]),
+                    np.array([p for _, p in res]))
+
+        if n == 0 or not self.vectorizable:
+            if n == 0:
+                return np.empty((0, 0)), np.empty((0, 0))
+            return scalar_rows(range(n))
+
+        r, v = orbit.r, orbit.v
+        rn = norm(r)
+        vn = norm(v)
+        vmax = np.sqrt(2*WGS84_EARTH_MU/rn)
+        fast = vn > vmax*0.999
+        small = rn < 1
+        hit = fast | small
+        if np.any(hit):
+            if not rv_only:
+                return scalar_rows(range(n))
+            rm = np.array(r)
+            vm = np.array(v)
+            vm[fast] = v[fast]*vmax[fast, None]/vn[fast, None]*0.999
+            rm[small] = [1, 0, 0]
+            idx_clean = np.flatnonzero(~hit)
+            idx_hit = np.flatnonzero(hit)
+            t = np.asarray(orbit.t)
+            groups = [(idx_hit, Orbit(rm[idx_hit], vm[idx_hit], t[idx_hit]),
+                       True)]
+            if idx_clean.size:
+                groups.append((idx_clean, orbit[idx_clean], False))
+        else:
+            groups = [(np.arange(n), orbit, False)]
+
+        chi = prior = None
+        fallback = []
+        for idx, orb, hitflag in groups:
+            # radec() rebuilds scalar orbits from (r, v, t); mirror that.
+            porb = orb if rv_only else Orbit(
+                np.array(orb.r), np.array(orb.v), np.array(orb.t))
+            bound = np.atleast_1d(porb.a) > 0
+            if not np.all(bound):
+                if not rv_only:
+                    return scalar_rows(range(n))
+                fallback.extend(idx[~bound].tolist())
+                if not np.any(bound):
+                    continue
+                idx = idx[bound]
+                orb = porb = orb[np.flatnonzero(bound)]
+            c, p = self._chi_batch(
+                orb, np.full(len(idx), hitflag), porb)
+            if chi is None:
+                chi = np.empty((n, c.shape[1]))
+                prior = np.empty((n, p.shape[1]))
+            chi[idx] = c
+            prior[idx] = p
+        if fallback:
+            c, p = scalar_rows(fallback)
+            if chi is None:
+                chi = np.empty((n, c.shape[1]))
+                prior = np.empty((n, p.shape[1]))
+            chi[fallback] = c
+            prior[fallback] = p
+        return chi, prior
+
+    def resid_many(self, orbit, scalar_orbit=None, rv_only=True):
+        """Vectorized ``np.concatenate(self.chi(orbit))`` for a vector Orbit.
+
+        Returns an array (n, nobs + nprior); see :meth:`chi_many`.
+        """
+        chi, prior = self.chi_many(orbit, scalar_orbit, rv_only)
+        return np.concatenate([chi, prior], axis=1)
+
+    def lnprob_many(self, P):
+        """Vectorized :meth:`lnprob`.
+
+        Equivalent to (and bitwise identical to) ``[self.lnprob(p) for p in
+        P]`` but evaluates all parameter vectors in one batched propagation
+        when the propagator and priors support it (see :attr:`vectorizable`);
+        otherwise it simply loops.
+
+        Parameters
+        ----------
+        P : array (n, 6)
+            Sampling parameters, one row per orbit.
+
+        Returns
+        -------
+        lnprob : ndarray (n,)
+            Log posterior probabilities.
+        lnprior : ndarray (n,)
+            Log prior probabilities.
+        """
+        P = np.asarray(P, dtype=float)
+        if P.ndim != 2 or P.shape[1] != 6:
+            raise ValueError("P must have shape (n, 6)")
+        if self.vectorizable and len(P) > 0:
+            try:
+                orbit = Orbit(np.array(P[:, 0:3]), np.array(P[:, 3:6]),
+                              self.epoch)
+                chilike, chiprior = self.chi_many(orbit)
+                lnprior = np.sum(-0.5*chiprior**2, axis=1)
+                out = np.sum(-0.5*chilike**2, axis=1)
+                out += lnprior
+                out[~np.isfinite(out)] = -np.inf
+                return out, lnprior
+            except Exception:
+                pass  # let the per-row path reproduce the exact behavior
+        res = [self.lnprob(p) for p in P]
+        return (np.array([a for a, _ in res], dtype=float),
+                np.array([b for _, b in res], dtype=float))
+
     def lnlike(self, orbit):
         """Calculate the log likelihood of the observations given an orbit.
 
@@ -1053,12 +1270,20 @@ class EmceeSampler:
     nWalker : int
         Number of 'walkers' to use in the Goodman & Weare algorithm.  This
         should generally be at least 12 for the 6-dimensional problem.
+    vectorize : bool, optional
+        Whether to evaluate all walkers of a half-ensemble in one call to
+        ``probfn.lnprob_many`` (emcee's ``vectorize=True``).  This gives
+        bitwise identical chains for a given random seed, but is much faster.
+        ``None`` (default) means use it when ``probfn`` provides
+        ``lnprob_many`` (as :class:`RVProbability` does); ``False`` forces
+        the classic one-call-per-walker path.
 
     Attributes
     ----------
     probfn
     initializer
     nWalker
+    vectorize
 
     Methods
     -------
@@ -1066,7 +1291,7 @@ class EmceeSampler:
         Generate samples, first discarding nBurn steps, and then keeping nStep
         steps.
     """
-    def __init__(self, probfn, initializer, nWalker=50):
+    def __init__(self, probfn, initializer, nWalker=50, vectorize=None):
         # Don't need emcee right here, but better to catch version
         # incompatibility in ctor than down below.
         import emcee
@@ -1076,6 +1301,17 @@ class EmceeSampler:
         self.probfn = probfn
         self.initializer = initializer
         self.nWalker = nWalker
+        has_many = callable(getattr(probfn, 'lnprob_many', None))
+        if vectorize is None:
+            vectorize = has_many
+        elif vectorize and not has_many:
+            raise ValueError("vectorize=True requires probfn.lnprob_many")
+        self.vectorize = bool(vectorize)
+
+    def _probfn_many(self, P):
+        # emcee expects one (lnprob, blob...) sequence per walker.
+        lnprob, lnprior = self.probfn.lnprob_many(P)
+        return list(zip(lnprob.tolist(), lnprior.tolist()))
 
     def sample(self, nBurn=1000, nStep=500):
         """Generate samples.
@@ -1102,9 +1338,15 @@ class EmceeSampler:
         # Type for emcee 'blobs' metadata
         dtype = [("lnprior", float)]
         walkers = self.initializer(self.nWalker)
-        sampler = emcee.EnsembleSampler(
-            self.nWalker, 6, self.probfn, blobs_dtype=dtype
-        )
+        if self.vectorize:
+            sampler = emcee.EnsembleSampler(
+                self.nWalker, 6, self._probfn_many, blobs_dtype=dtype,
+                vectorize=True
+            )
+        else:
+            sampler = emcee.EnsembleSampler(
+                self.nWalker, 6, self.probfn, blobs_dtype=dtype
+            )
         pos, _, _, _ = sampler.run_mcmc(walkers, max(nBurn, 1))
         sampler.reset()
         # Could add a trim step here to cut out any huge outliers.
@@ -1306,13 +1548,66 @@ class LeastSquaresOptimizer:
         self.fracstep = fracstep
         self.probfn = probfn
 
-    def resid(self, p):
+    def resid(self, p, probfn=None):
         orb = self.translator.param_to_orbit(p)
-        chi = np.concatenate(self.probfn.chi(orb))
+        chi = np.concatenate((probfn or self.probfn).chi(orb))
         return chi
+
+    def _ad_setup(self, p):
+        """``(propagator, wrt)`` when the Jacobian can come from one
+        sensitivity propagation on the JAX engine, else None."""
+        prop = getattr(self.probfn, "propagator", None)
+        if not hasattr(prop, "linearize") or not hasattr(self.probfn, "_time"):
+            return None
+        wrt = tuple(k[5:] if k.startswith('log10') else k
+                    for k in self.translator.orbitattr)
+        try:
+            orbit = self.translator.param_to_orbit(p)
+            # same size rule as ``backend="auto"``: worth it only if the
+            # len(p) + 1 propagations of a finite-difference Jacobian are
+            if prop._engine([orbit] * (len(p) + 1), np.atleast_1d(self.probfn._time)) is None:
+                return None
+            if not set(wrt) <= set(prop.parameter_names()):
+                return None
+        except Exception:
+            if getattr(prop, "backend", None) == "jax":
+                raise
+            return None
+        return prop, wrt
+
+    def jac(self, p):
+        """Jacobian of :meth:`resid`.
+
+        With a numerical propagator on the JAX engine, the propagation is
+        differentiated exactly (state transition matrix plus sensitivities
+        to fitted ``propkw`` parameters) in one pass, and only the cheap
+        observation model is finite-differenced (central differences) on
+        the linearized propagation.  Otherwise this is a forward-difference
+        Jacobian with ``len(p) + 1`` full evaluations, like SciPy's default.
+        """
+        import copy
+        p = np.asarray(p, dtype=float)
+        setup = self._ad_setup(p)
+        if setup is None:
+            h = np.sqrt(np.finfo(float).eps) * np.maximum(1.0, np.abs(p))
+            f0 = self.resid(p)
+            return np.array([(self.resid(p + h[i] * e) - f0) / h[i]
+                             for i, e in enumerate(np.eye(p.size))]).T
+        prop, wrt = setup
+        lin = prop.linearize(self.translator.param_to_orbit(p), np.atleast_1d(self.probfn._time), wrt)
+        probfn = copy.copy(self.probfn)
+        probfn.propagator = lin
+        h = np.finfo(float).eps ** (1 / 3) * np.maximum(1.0, np.abs(p))
+        cols = [(self.resid(p + h[i] * e, probfn) - self.resid(p - h[i] * e, probfn)) / (2 * h[i])
+                for i, e in enumerate(np.eye(p.size))]
+        return np.array(cols).T
 
     def optimize(self, **fit_kws):
         """Run the optimizer and return the resulting fit parameters.
+
+        The Jacobian is :meth:`jac` (exact propagation derivatives on the
+        JAX engine) when the propagator supports it and ``jac`` is not given
+        in ``fit_kws``; otherwise SciPy's default finite differences.
 
         Returns
         -------
@@ -1326,6 +1621,8 @@ class LeastSquaresOptimizer:
         if 'maxfev' in fit_kws:
             nmax = fit_kws.pop('maxfev')
             fit_kws['max_nfev'] = nmax
+        if 'jac' not in fit_kws and self._ad_setup(np.asarray(par0, dtype=float)) is not None:
+            fit_kws['jac'] = self.jac
         self.result = scipy.optimize.least_squares(
             self.resid, par0, **fit_kws)
         orbit = self.translator.param_to_orbit(self.result.x)
@@ -1589,17 +1886,18 @@ class LMOptimizerAngular:
         chi = np.concatenate(self.probfn.chi(self._getOrbit(p)))
         return chi
 
+    def _resid_many(self, P):
+        if not getattr(self.probfn, 'vectorizable', False):
+            return None
+        rv = [radecRateObsToRV(*row, self.initObsPos, self.initObsVel)
+              for row in P]
+        orbit = Orbit(np.array([r for r, _ in rv]),
+                      np.array([v for _, v in rv]), self.probfn.epoch)
+        return self.probfn.resid_many(orbit)
+
     def _jac(self, p):
-        dx = np.max([self.fracstep*np.abs(p), self.absstep], axis=0)
-        f0 = self._resid(p)
-        p0 = np.array(p)
-        pi = p0.copy()
-        res = np.zeros((len(f0), len(p)), dtype='f8')
-        for i, di in enumerate(dx):
-            pi[i] = p0[i] + di
-            res[:, i] = (self._resid(pi)-f0)/di
-            pi[i] = p0[i]
-        return res
+        return _fd_jacobian(self._resid, self._resid_many, p, self.fracstep,
+                            self.absstep, contiguous=True)
 
     def optimize(self, usejac=True, **fit_kws):
         """Run the optimizer and return the resulting fit parameters.
@@ -1695,17 +1993,16 @@ class LMOptimizer:
         chi = np.concatenate(self.probfn.chi(self._getOrbit(p)))
         return chi
 
+    def _resid_many(self, P):
+        if not getattr(self.probfn, 'vectorizable', False):
+            return None
+        orbit = Orbit(np.array(P[:, :3]), np.array(P[:, 3:]),
+                      self.probfn.epoch)
+        return self.probfn.resid_many(orbit)
+
     def _jac(self, p):
-        dx = np.max([self.fracstep*np.abs(p), self.absstep], axis=0)
-        f0 = self._resid(p)
-        p0 = np.array(p)
-        pi = p0.copy()
-        res = np.zeros((len(f0), len(p)), dtype='f8')
-        for i, di in enumerate(dx):
-            pi[i] = p0[i] + di
-            res[:, i] = (self._resid(pi)-f0)/di
-            pi[i] = p0[i]
-        return res
+        return _fd_jacobian(self._resid, self._resid_many, p, self.fracstep,
+                            self.absstep, contiguous=True)
 
     def optimize(self, usejac=True, **fit_kws):
         """Run the optimizer and return the resulting fit parameters.
@@ -1835,15 +2132,8 @@ class SGP4LMOptimizer:
         return chi
 
     def _jac(self, p):
-        dx = np.max([self.fracstep*np.abs(p), self.absstep], axis=0)
-        f0 = self._resid(p)
-        p0 = np.array(p)
-        ind = np.arange(len(p), dtype='i4')
-        fi = [self._resid(p0+(ind == i)*di)
-              for (i, di) in zip(np.arange(len(p)), dx)]
-
-        res = np.array([(x - f0)/hi for (x, hi) in zip(fi, dx)]).T
-        return res
+        return _fd_jacobian(self._resid, None, p, self.fracstep,
+                            self.absstep, contiguous=False)
 
 
     def optimize(self, **fit_kws):
@@ -1910,34 +2200,43 @@ class EquinoctialLMOptimizer:
         self.absstep = absstep
         self.fracstep = fracstep
 
-    def _getOrbit(self, p):
-        if isinstance(p, dict):
-            param = np.array([p[x].value for x in self.fieldnames]).copy()
-        else:
-            param = p.copy()
+    @staticmethod
+    def _clampParam(param):
+        """Limit |(ex, ey)| < 1 and convert aem7 to a (modifies param)."""
         e2 = np.hypot(param[3], param[4])
         if e2 >= 0.999:
             norm = 0.999/e2
             param[3] *= norm
             param[4] *= norm
         param[0] *= 1e7
+        return param
+
+    def _getOrbit(self, p):
+        if isinstance(p, dict):
+            param = np.array([p[x].value for x in self.fieldnames]).copy()
+        else:
+            param = p.copy()
+        param = self._clampParam(param)
         return Orbit.fromEquinoctialElements(*param,
                                              t=self.probfn.epoch)
+
+    def _resid_many(self, P):
+        if not getattr(self.probfn, 'vectorizable', False):
+            return None
+        Q = np.array([self._clampParam(row.copy()) for row in P])
+        orbit = Orbit.fromEquinoctialElements(
+            *(np.array(c) for c in Q.T), t=self.probfn.epoch)
+        return self.probfn.resid_many(
+            orbit, scalar_orbit=lambda i: self._getOrbit(P[i]),
+            rv_only=False)
 
     def _resid(self, p):
         chi = np.concatenate(self.probfn.chi(self._getOrbit(p)))
         return chi
 
     def _jac(self, p):
-        dx = np.max([self.fracstep*np.abs(p), self.absstep], axis=0)
-        f0 = self._resid(p)
-        p0 = np.array(p)
-        ind = np.arange(len(p), dtype='i4')
-        fi = [self._resid(p0+(ind == i)*di)
-              for (i, di) in zip(np.arange(len(p)), dx)]
-
-        res = np.array([(x - f0)/hi for (x, hi) in zip(fi, dx)]).T
-        return res
+        return _fd_jacobian(self._resid, self._resid_many, p, self.fracstep,
+                            self.absstep, contiguous=False)
 
 
     def optimize(self, **fit_kws):
@@ -1961,6 +2260,29 @@ class EquinoctialLMOptimizer:
         self.result.covar[:, 0] *= 1e7
         self.result.covar[0, :] *= 1e7
         return param
+
+
+def _fd_jacobian(resid, resid_many, p, fracstep, absstep, contiguous):
+    """Forward-difference Jacobian of ``resid`` at ``p``.
+
+    Step sizes are ``max(fracstep*|p|, absstep)``.  If ``resid_many`` is
+    given, all perturbed parameter vectors are evaluated with a single call
+    ``resid_many(P)`` (P shaped (len(p), len(p)), row i has parameter i
+    perturbed); the arithmetic is identical to the one-at-a-time loop, so the
+    result is too.  ``resid_many`` may return None to request the loop.
+    """
+    dx = np.max([fracstep*np.abs(p), absstep], axis=0)
+    f0 = resid(p)
+    p0 = np.array(p)
+    F = None
+    if resid_many is not None:
+        F = resid_many(p0 + np.diag(dx))
+    if F is None:
+        fi = [resid(p0 + (np.arange(len(p0)) == i)*di)
+              for i, di in enumerate(dx)]
+        F = np.array(fi)
+    res = ((F - f0)/dx[:, None]).T
+    return np.ascontiguousarray(res) if contiguous else res
 
 
 def damper(chi, damp):

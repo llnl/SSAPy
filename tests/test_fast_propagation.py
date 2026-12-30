@@ -252,3 +252,51 @@ def test_parameter_sensitivities_match_finite_differences():
     with pytest.raises(ValueError):
         RK8Propagator(AccelKepler(), 30.0, backend="legacy").stm(orbit, times)
 
+
+# -- orbit determination --------------------------------------------------------
+
+def _geo_problem(prop):
+    import astropy.units as u
+    from astropy.coordinates import Latitude, Longitude
+    from astropy.table import QTable
+    from astropy.time import Time
+    import ssapy
+    from ssapy.constants import RGEO, VGEO
+    from ssapy.rvsampler import RVProbability
+    t0 = Time(2458316., format="jd")
+    r0 = np.array([RGEO * 0.98, RGEO * 0.2, RGEO * 0.05])
+    v0 = np.array([-VGEO * 0.2, VGEO * 0.97, VGEO * 0.01])
+    truth = Orbit(r0, v0, t0.gps, propkw={"area": 20.0})
+    observer = ssapy.EarthObserver(100.0, 33.0, 1300.0)
+    times = t0 + np.linspace(0, 12, 25) * u.h
+    ra, dec, _ = ssapy.radec(truth, times, observer=observer, propagator=prop)
+    rs, vs = observer.getRV(times)
+    arc = QTable()
+    arc["ra"] = Longitude(ra * u.rad)
+    arc["dec"] = Latitude(dec * u.rad)
+    arc["rStation_GCRF"] = rs * u.m
+    arc["vStation_GCRF"] = vs * u.m / u.s
+    arc["time"] = Time(times)
+    arc["sigma"] = np.ones(len(times)) * u.arcsec
+    return RVProbability(arc, t0, priors=[], propagator=prop), truth
+
+
+def test_least_squares_uses_exact_propagation_jacobian():
+    from scipy.optimize._numdiff import approx_derivative
+    from ssapy.rvsampler import LeastSquaresOptimizer, ParamOrbitRV
+    acc = AccelKepler() + AccelSolRad(CR=1.5, mass=10.0)
+    prob, truth = _geo_problem(RK8Propagator(acc, 60.0, backend="jax"))
+    p = np.concatenate([truth.r + [2e3, -1e3, 5e2], truth.v + [0.1, -0.2, 0.05], [np.log10(15.0)]])
+    opt = LeastSquaresOptimizer(prob, p, ParamOrbitRV, orbitattr=["log10area"])
+    assert opt._ad_setup(p) is not None
+    J = opt.jac(p)
+    J_fd = approx_derivative(opt.resid, p, method="3-point",
+                             abs_step=np.r_[[1.0] * 3, [1e-4] * 3, [1e-4]])
+    np.testing.assert_allclose(J, J_fd, rtol=1e-4, atol=1e-6 * np.abs(J_fd).max())
+    fit = opt.optimize()
+    np.testing.assert_allclose(fit[:3], truth.r, atol=1.0)
+    assert abs(10 ** fit[6] - 20.0) < 0.5
+    # without the engine the optimiser keeps SciPy's finite differences
+    legacy = LeastSquaresOptimizer(_geo_problem(RK8Propagator(acc, 60.0, backend="legacy"))[0], p,
+                                   ParamOrbitRV, orbitattr=["log10area"])
+    assert legacy._ad_setup(p) is None
