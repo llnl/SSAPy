@@ -28,6 +28,8 @@ dependencies = [
     "ipython_genutils",
     "jplephem",
     "tqdm",
+    # Compiled propagation engine (ssapy.fast_propagation) and ssapy.dynamics' JAX backend.
+    "jax>=0.4.30",
     # Ephemerides, gravity models, and textures. Required so that a plain
     # `pip install llnl-ssapy` can propagate; pins match ssatk's.
     "ssa-data-core==0.0.1",
@@ -53,6 +55,9 @@ all-data = [
     "ssa-data-propulsion==0.0.1",
     "ssa-data-benchmarks==0.0.1",
 ]
+
+# CasADi backend for ssapy.dynamics (trajectory optimisation, code export).
+casadi = ["casadi>=3.6"]
 
 dev = [
     "pytest",
