@@ -54,6 +54,18 @@ _BURNUP_RADIUS = EARTH_RADIUS + 100e3
 _MOON_CHECK_MARGIN = 50e6
 
 
+#: Factor by which the JAX engine tightens SciPy-style rtol/atol (see SciPyPropagator).
+_SCIPY_TOL_FACTOR = 30.0
+#: Typical adaptive step [s] used only to size jobs for ``backend="auto"``.
+_ADAPTIVE_TYPICAL_STEP = 200.0
+
+
+def _check_backend(backend):
+    if backend not in ("auto", "jax", "legacy"):
+        raise ValueError("backend must be 'auto', 'jax' or 'legacy'")
+    return backend
+
+
 def _positive_step(h):
     h = float(h)
     if not np.isfinite(h) or h <= 0:
@@ -398,7 +410,191 @@ impact_event.terminal = True
 impact_event.direction = -1
 
 
-class SciPyPropagator(Propagator):
+class _EngineDispatch:
+    """Run a numerical propagator on the compiled JAX engine
+    (:mod:`ssapy.fast_propagation`) when possible, else its legacy loop.
+
+    Subclasses implement :meth:`_engine_spec` and
+    ``_getRVOneWithMaskLegacy``.  ``backend`` is ``"auto"`` (engine when the
+    force model converts and the job is big enough to repay compilation), ``"jax"`` (always; raises if impossible) or
+    ``"legacy"``.
+    """
+
+    backend = "legacy"
+
+    def _engine_spec(self):
+        """``(h, method, kwargs, typical_step)`` for the engine, or None."""
+        return None
+
+    def __getstate__(self):
+        # The compiled engine holds jitted functions; it is rebuilt on demand.
+        state = self.__dict__.copy()
+        state.pop("_fast_engine", None)
+        return state
+
+    def _fast(self):
+        """The (cached) engine for this propagator, or None when it cannot
+        be used.  Raises instead under ``backend="jax"``."""
+        spec = self._engine_spec()
+        if self.backend == "legacy" or spec is None:
+            if self.backend == "jax":
+                raise ValueError(f"{self!r} cannot run on the JAX engine")
+            return None
+        from . import fast_propagation as fp
+        from .dynamics.legacy import UnsupportedAccelError
+        if not fp.jax_available():
+            if self.backend == "jax":
+                raise ImportError("backend='jax' needs JAX, a dependency of SSAPy: pip install 'jax>=0.4.30'")
+            return None
+        eng = self.__dict__.get("_fast_engine")
+        if eng is None:
+            h, method, kwargs, _ = spec
+            eng = fp.Engine(self.accel, h, method, **kwargs)
+            try:
+                eng.check_supported()
+            except (UnsupportedAccelError, TypeError, ValueError):
+                if self.backend == "jax":
+                    raise
+                eng = False
+            self.__dict__["_fast_engine"] = eng
+        return eng or None
+
+    def _engine(self, orbits, times):
+        """The engine to use for this request, or None for the legacy loop."""
+        eng = self._fast()
+        if eng is None:
+            return None
+        if self.backend == "auto":
+            from . import fast_propagation as fp
+            times = np.asarray(times, dtype=float)
+            t0 = np.array([float(o.t) for o in orbits])
+            span = np.max(np.abs(times[None, :] - t0[:, None])) if times.size else 0.0
+            if len(orbits) * span / self._engine_spec()[3] < fp.AUTO_MIN_STEPS:
+                return None
+        return eng
+
+    def _engine_rv(self, eng, orbits, times):
+        """(r, v, valid) arrays of shape (n, m, 3), (n, m, 3), (n, m) from the engine."""
+        times = np.asarray(times, dtype=float)
+        n = len(orbits)
+        states = np.empty((n, times.size, 6))
+        valid = np.zeros((n, times.size), dtype=bool)
+        t0s = np.array([float(o.t) for o in orbits])
+        for t0 in np.unique(t0s):
+            members = np.nonzero(t0s == t0)[0]
+            r0 = np.array([orbits[i].r for i in members], dtype=float)
+            v0 = np.array([orbits[i].v for i in members], dtype=float)
+            kws = [dict(getattr(orbits[i], "propkw", None) or {}) for i in members]
+            states[members], valid[members] = eng.propagate(r0, v0, t0, times, kws)
+        for i in np.nonzero(~valid.all(axis=1))[0]:
+            print("Impact or atmospheric burn-up detected; propagation stopped for orbit", i)
+        return states[..., :3], states[..., 3:], valid
+
+    def _getRVManyWithMask(self, orbit, time):
+        orbits = list(orbit)
+        eng = self._engine(orbits, time)
+        if eng is None:
+            return super()._getRVManyWithMask(orbit, time)
+        r, v, valid = self._engine_rv(eng, orbits, time)
+        common = valid.all(axis=0)
+        return r[:, common], v[:, common], common
+
+    def _getRVOneWithMask(self, orbit, tQuery):
+        eng = self._engine([orbit], np.atleast_1d(tQuery))
+        if eng is None:
+            return self._getRVOneWithMaskLegacy(orbit, tQuery)
+        r, v, valid = self._engine_rv(eng, [orbit], np.atleast_1d(np.asarray(tQuery, dtype=np.float64)))
+        return r[0][valid[0]], v[0][valid[0]], valid[0]
+
+    def _require_fast(self):
+        eng = self._fast()
+        if eng is None:
+            raise ValueError(f"{self!r} cannot run on the JAX engine (needs JAX, a supported "
+                             "force model and backend other than 'legacy')")
+        return eng
+
+    def sensitivities(self, orbit, times, wrt=()):
+        """States at ``times`` and their derivatives with respect to the
+        initial state and force-model parameters, by forward-mode automatic
+        differentiation through the JAX engine.
+
+        Parameters
+        ----------
+        orbit : Orbit
+            Scalar orbit; its ``propkw`` supplies parameter values.
+        times : array_like (m,)
+            GPS seconds.
+        wrt : sequence of str
+            Parameter names to differentiate with respect to, e.g.
+            ``("area", "CR")`` or ``("mu_earth",)``; see
+            :meth:`parameter_names`.
+
+        Returns
+        -------
+        states : ndarray (m, 6)
+            ``[r, v]`` at ``times``.
+        valid : ndarray (m,) of bool
+            False after impact or burn-up.
+        jac : ndarray (m, 6, 6 + len(wrt))
+            ``d [r, v](t) / d [r, v](orbit.t), wrt...``.
+        """
+        eng = self._require_fast()
+        return eng.sensitivities(orbit.r, orbit.v, float(orbit.t), np.atleast_1d(times),
+                                 getattr(orbit, "propkw", None), wrt)
+
+    def stm(self, orbit, times):
+        """State transition matrices ``d x(t) / d x(orbit.t)`` at ``times``,
+        shape ``(m, 6, 6)`` with ``x = [r, v]``; see :meth:`sensitivities`."""
+        return self.sensitivities(orbit, times)[2][..., :6]
+
+    def parameter_names(self):
+        """Runtime parameters of the force model (``propkw`` keys and valid
+        ``wrt`` names for :meth:`sensitivities`)."""
+        return self._require_fast().parameter_names()
+
+    def linearize(self, orbit, times, wrt=()):
+        """A propagator reproducing this one, to first order, for orbits near
+        ``orbit`` (same epoch) at exactly ``times``: one sensitivity
+        propagation replaces any number of nearby propagations, e.g. for
+        finite-difference Jacobians of observation models.  Other times or
+        epochs fall back to this propagator."""
+        states, valid, jac = self.sensitivities(orbit, times, wrt)
+        return _LinearizedPropagator(self, orbit, times, states, valid, jac, wrt)
+
+
+class _LinearizedPropagator(Propagator):
+    """First-order replay of one sensitivity propagation; see
+    :meth:`_EngineDispatch.linearize`."""
+
+    def __init__(self, base, orbit, times, states, valid, jac, wrt):
+        self.base = base
+        self.t = float(orbit.t)
+        self.times = np.atleast_1d(np.asarray(times, dtype=float)).copy()
+        self.wrt = tuple(wrt)
+        self.z0 = self._z(orbit)
+        self.states, self.valid, self.jac = states, valid, jac
+
+    def _z(self, orbit):
+        kw = getattr(orbit, "propkw", None) or {}
+        return np.concatenate([np.asarray(orbit.r, float), np.asarray(orbit.v, float),
+                               [float(kw[w]) for w in self.wrt]])
+
+    def _covers(self, orbit, time):
+        time = np.atleast_1d(np.asarray(time, dtype=float))
+        return float(orbit.t) == self.t and np.array_equal(time, self.times)
+
+    def _getRVOneWithMask(self, orbit, time):
+        if not self._covers(orbit, time):
+            return self.base._getRVOneWithMask(orbit, time)
+        x = self.states + self.jac @ (self._z(orbit) - self.z0)
+        return x[self.valid, :3], x[self.valid, 3:], self.valid.copy()
+
+    def _getRVOne(self, orbit, time):
+        r, v, _ = self._getRVOneWithMask(orbit, time)
+        return r, v
+
+
+class SciPyPropagator(_EngineDispatch, Propagator):
     """Propagate using the scipy.integrate.solve_ivp ODE solver.
 
     Parameters
@@ -409,9 +605,17 @@ class SciPyPropagator(Propagator):
         Keyword arguments to pass to `scipy.integrate.solve_ivp`.  Of particular
         interest may be the kwarg `rtol`, which usually yields reasonable
         results when set ~1e-7.  For best results, check for convergence.
+    backend : {"auto", "jax", "legacy"}
+        ``"auto"`` (default) runs the compiled adaptive JAX engine
+        (embedded RK7(8) honouring ``rtol``/``atol``/``first_step``) when the
+        force model is supported, ``method`` is an explicit
+        Runge-Kutta method (RK45, DOP853, RK23), no other ``ode_kwargs`` are
+        given and the job is large enough; otherwise ``scipy.integrate.solve_ivp``
+        exactly as before.  ``"jax"`` forces the engine, ``"legacy"`` SciPy.
     """
-    def __init__(self, accel, ode_kwargs=None):
+    def __init__(self, accel, ode_kwargs=None, backend="auto"):
         self.accel = accel
+        self.backend = _check_backend(backend)
         if ode_kwargs is None:
             ode_kwargs = {'rtol': 1e-7}
         self.ode_kwargs = dict(ode_kwargs)
@@ -423,7 +627,22 @@ class SciPyPropagator(Propagator):
                 self.ode_kwargs[name] = float(value) if value.ndim == 0 else tuple(value)
 
     def __repr__(self):
-        return "SciPyPropagator({!r}, {!r})".format(self.accel, self.ode_kwargs)
+        if self.backend == "auto":
+            return "SciPyPropagator({!r}, {!r})".format(self.accel, self.ode_kwargs)
+        return "SciPyPropagator({!r}, {!r}, backend={!r})".format(self.accel, self.ode_kwargs, self.backend)
+
+    def _engine_spec(self):
+        kw = dict(self.ode_kwargs)
+        method = kw.pop("method", "RK45")
+        if method not in ("RK45", "DOP853", "RK23") or set(kw) - {"rtol", "atol", "first_step"}:
+            return None
+        h = float(kw.get("first_step") or 60.0)
+        # RK7(8) step control is looser than DOP853's at equal nominal
+        # tolerances; tighten so the engine is at least as accurate as SciPy.
+        f = _SCIPY_TOL_FACTOR
+        return (h, "rk78", {"rtol": float(kw.get("rtol", 1e-3)) / f,
+                            "atol": np.asarray(kw.get("atol", 1e-6), dtype=float) / f},
+                _ADAPTIVE_TYPICAL_STEP)
 
     @staticmethod
     def _concatenateOdeSolutions(sol0, sol1):
@@ -498,7 +717,7 @@ class SciPyPropagator(Propagator):
         r, v, _ = self._getRVOneWithMask(orbit, tQuery)
         return r, v
 
-    def _getRVOneWithMask(self, orbit, tQuery):
+    def _getRVOneWithMaskLegacy(self, orbit, tQuery):
         from scipy.integrate._ivp.base import ConstantDenseOutput
         from scipy.integrate._ivp.common import OdeSolution
         # Cache the dense solution and whether each end is terminal.
@@ -569,14 +788,15 @@ class SciPyPropagator(Propagator):
         return hash((
             "SciPyPropagator",
             self.accel,
-            frozenset(self.ode_kwargs.items())
+            frozenset(self.ode_kwargs.items()),
+            self.backend
         ))
 
     def __eq__(self, rhs):
         if not isinstance(rhs, SciPyPropagator):
             return False
         return (
-            self.accel == rhs.accel and self.ode_kwargs == rhs.ode_kwargs
+            self.accel == rhs.accel and self.ode_kwargs == rhs.ode_kwargs and self.backend == rhs.backend
         )
 
 
@@ -625,7 +845,7 @@ class _StateInterpolant:
         return np.concatenate([position, velocity], axis=-1)
 
 
-class RKPropagator(Propagator, ABC):
+class RKPropagator(_EngineDispatch, Propagator, ABC):
     """Abstract base class for Runge-Kutta-based orbit propagators.
 
     Subclasses implement :meth:`_prop` to define the propagation logic and set
@@ -649,6 +869,8 @@ class RKPropagator(Propagator, ABC):
                 ...
     """
     _minPoints = None  # subclass should override
+    #: Runge-Kutta method of the compiled JAX engine, or None (legacy loop only).
+    _jax_method = None
 
     @abstractmethod
     def _prop(self):
@@ -658,7 +880,7 @@ class RKPropagator(Propagator, ABC):
         r, v, _ = self._getRVOneWithMask(orbit, tQuery)
         return r, v
 
-    def _getRVOneWithMask(self, orbit, tQuery):
+    def _getRVOneWithMaskLegacy(self, orbit, tQuery):
         from collections import deque
         from scipy.interpolate import make_interp_spline
         # Pattern for RK interpolant is:
@@ -739,15 +961,27 @@ class RK4Propagator(RKPropagator):
         Step size in seconds.  Reasonable values are ~50s for LEO propagations
         over a ~day for ~meter accuracy, or 1000s for GEO propagations over a
         few days with ~meter accuracy.  For best results, check for convergence.
+    backend : {"auto", "jax", "legacy"}
+        ``"auto"`` (default) runs the compiled JAX engine
+        (:mod:`ssapy.fast_propagation`) when the force model is supported
+        and the job is large enough; otherwise the legacy Python loop.  ``"jax"`` forces the engine, ``"legacy"`` the loop.  The engine
+        steps exactly onto each requested time instead of interpolating.
     """
     _minPoints = 3
+    _jax_method = "rk4"
 
-    def __init__(self, accel, h):
+    def _engine_spec(self):
+        return (self.h, "rk4", {}, self.h)
+
+    def __init__(self, accel, h, backend="auto"):
         self.accel = accel
         self.h = _positive_step(h)
+        self.backend = _check_backend(backend)
 
     def __repr__(self):
-        return "RK4Propagator({!r}, {!r})".format(self.accel, self.h)
+        if self.backend == "auto":
+            return "RK4Propagator({!r}, {!r})".format(self.accel, self.h)
+        return "RK4Propagator({!r}, {!r}, backend={!r})".format(self.accel, self.h, self.backend)
 
     def _prop(self, times, states, h, tthresh, propkw):
         """Propagate in one direction.
@@ -812,14 +1046,15 @@ class RK4Propagator(RKPropagator):
         return hash((
             "RK4Propagator",
             self.accel,
-            self.h
+            self.h,
+            self.backend
         ))
 
     def __eq__(self, rhs):
         if not isinstance(rhs, RK4Propagator):
             return False
         return (
-            self.accel == rhs.accel and self.h == rhs.h
+            self.accel == rhs.accel and self.h == rhs.h and self.backend == rhs.backend
         )
 
 
@@ -834,12 +1069,22 @@ class RK8Propagator(RKPropagator):
         Step size in seconds.  ~70s yields accuracy of ~1e-6 meters at GEO over
         a couple of days.  ~20s yields accuracy of ~1e-5 meters at LEO over a
         few hours.
+    backend : {"auto", "jax", "legacy"}
+        ``"auto"`` (default) runs the compiled JAX engine
+        (:mod:`ssapy.fast_propagation`) when the force model is supported
+        and the job is large enough; otherwise the legacy Python loop.  ``"jax"`` forces the engine, ``"legacy"`` the loop.  The engine
+        steps exactly onto each requested time instead of interpolating.
     """
     _minPoints = 7
+    _jax_method = "rk8"
 
-    def __init__(self, accel, h):
+    def _engine_spec(self):
+        return (self.h, self._jax_method, {}, self.h) if self._jax_method else None
+
+    def __init__(self, accel, h, backend="auto"):
         self.accel = accel
         self.h = _positive_step(h)
+        self.backend = _check_backend(backend)
 
     # Class level variables for Butcher tableau
     c = np.array([0, 1 / 18, 1 / 12, 1 / 8, 5 / 16, 3 / 8, 59 / 400, 93 / 200, 5490023248 / 9719169821, 13 / 20, 1201146811 / 1299019798, 1, 1], dtype=np.float64)
@@ -859,7 +1104,9 @@ class RK8Propagator(RKPropagator):
     b8 = np.array([14005451 / 335480064, 0, 0, 0, 0, -59238493 / 1068277825, 181606767 / 758867731, 561292985 / 797845732, -1041891430 / 1371343529, 760417239 / 1151165299, 118820643 / 751138087, -528747749 / 2220607170, 1 / 4], dtype=np.float64)
 
     def __repr__(self):
-        return "RK8Propagator({!r}, {!r})".format(self.accel, self.h)
+        if self.backend == "auto":
+            return "RK8Propagator({!r}, {!r})".format(self.accel, self.h)
+        return "RK8Propagator({!r}, {!r}, backend={!r})".format(self.accel, self.h, self.backend)
 
     def _prop(self, times, states, h, tthresh, propkw):
         """Propagate in one direction.
@@ -928,14 +1175,15 @@ class RK8Propagator(RKPropagator):
         return hash((
             "RK8Propagator",
             self.accel,
-            self.h
+            self.h,
+            self.backend
         ))
 
     def __eq__(self, rhs):
         if not isinstance(rhs, RK8Propagator):
             return False
         return (
-            self.accel == rhs.accel and self.h == rhs.h
+            self.accel == rhs.accel and self.h == rhs.h and self.backend == rhs.backend
         )
 
 
@@ -955,22 +1203,33 @@ class RK78Propagator(RK8Propagator):
         integrator step size.  Broadcasts to 6-dimensions.  A good target is
         usually ~[1e-6, 1e-6, 1e-6, 1e-9, 1e-9, 1e-9] for cm accuracy at GEO
         over a few days, or around LEO over a few hours.
+    backend : {"auto", "jax", "legacy"}
+        ``"auto"`` (default) runs the compiled adaptive JAX engine (same
+        tableau and step control, stepping exactly onto requested times) when
+        the force model is supported and the job is large enough; ``"jax"`` forces it, ``"legacy"`` keeps the Python loop.
     """
     _minPoints = 7
+    _jax_method = "rk78"
 
-    def __init__(self, accel, h, tol=(1e-6,) * 3 + (1e-9,) * 3):
+    def _engine_spec(self):
+        return (self.h, "rk78", {"atol": self.tol}, _ADAPTIVE_TYPICAL_STEP)
+
+    def __init__(self, accel, h, tol=(1e-6,) * 3 + (1e-9,) * 3, backend="auto"):
         self.accel = accel
         self.h = _positive_step(h)
         tolerance = np.broadcast_to(np.asarray(tol, dtype=float), (6,))
         if not np.all(np.isfinite(tolerance)) or np.any(tolerance <= 0):
             raise ValueError("tol must contain finite positive tolerances")
         self.tol = tuple(float(value) for value in tolerance)
+        self.backend = _check_backend(backend)
 
     # Inherit most class vars from RK8Propagator, but need b7 coefficients
     b7 = np.array([13451932 / 455176623, 0, 0, 0, 0, -808719846 / 976000145, 1757004468 / 5645159321, 656045339 / 265891186, -3867574721 / 1518517206, 465885868 / 322736535, 53011238 / 667516719, 2 / 45, 0])
 
     def __repr__(self):
-        return "RK78Propagator({!r}, {!r}, {!r})".format(self.accel, self.h, self.tol)
+        if self.backend == "auto":
+            return "RK78Propagator({!r}, {!r}, {!r})".format(self.accel, self.h, self.tol)
+        return "RK78Propagator({!r}, {!r}, {!r}, backend={!r})".format(self.accel, self.h, self.tol, self.backend)
 
     def _prop(self, times, states, h, tthresh, propkw):
         """Propagate in one direction.
@@ -1058,14 +1317,15 @@ class RK78Propagator(RK8Propagator):
             "RK78Propagator",
             self.accel,
             self.h,
-            self.tol
+            self.tol,
+            self.backend
         ))
 
     def __eq__(self, rhs):
         if not isinstance(rhs, RK78Propagator):
             return False
         return (
-            self.accel == rhs.accel and self.h == rhs.h and self.tol == rhs.tol
+            self.accel == rhs.accel and self.h == rhs.h and self.tol == rhs.tol and self.backend == rhs.backend
         )
 
 
@@ -1275,7 +1535,10 @@ def default_numerical(*args, cls=None, accel=None, extra_accel=None):
     *args : list
         Arguments to Propagator
     cls : Propagator
-        class to use.  Default of None means SciPyPropagator.
+        class to use.  Default of None means SciPyPropagator (DOP853), which
+        runs on the compiled JAX engine for large jobs;
+        pass ``cls=partial(SciPyPropagator, ode_kwargs=..., backend="legacy")``
+        for SciPy itself.
     accel : Accel
         acceleration model to use.  Default of None means Earth(4, 4), sun, moon.
     extra_accel : Accel or list of Accel, optional
