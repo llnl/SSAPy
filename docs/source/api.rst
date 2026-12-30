@@ -19,8 +19,13 @@ and/or heavy dependencies.  Below lists the packages available in the ``ssapy`` 
       ssapy.compute
       ssapy.constants
       ssapy.correlate_tracks
+      ssapy.dynamics
+      ssapy.dynamics.data
+      ssapy.dynamics.forces
+      ssapy.dynamics.formulations
       ssapy.ellipsoid
       ssapy.ephemeris
+      ssapy.fast_propagation
       ssapy.gravity
       ssapy.io
       ssapy.linker

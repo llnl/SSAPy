@@ -12,6 +12,8 @@
    examples
    benchmarks
    concepts
+   dynamics
+   performance
    contribution_guide
    references
 
